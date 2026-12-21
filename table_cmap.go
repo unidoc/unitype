@@ -36,9 +36,12 @@ type encodingRecord struct {
 	offset     offset32
 }
 
-// maxCmapMappings bounds the codes parseCmap maps across all subtables: room
-// for one full-Unicode format 12 subtable plus one full format 4 subtable.
-const maxCmapMappings = maxUnicodeCodePoint + 1 + 0x10000
+// maxCmapCost bounds the work parseCmap does across all subtables. Each parsed
+// subtable costs the character codes it maps plus the length of its per-glyph
+// arrays, which are allocated however few codes it maps. The budget has room
+// for one full-Unicode format 12 subtable and one full format 4 subtable, plus
+// eight subtables' worth of per-glyph arrays at the maximum glyph count.
+const maxCmapCost = maxUnicodeCodePoint + 1 + 0x10000 + 8*0x10000
 
 func (f *font) parseCmap(r *byteReader) (*cmapTable, error) {
 	if f.maxp == nil {
@@ -73,13 +76,13 @@ func (f *font) parseCmap(r *byteReader) (*cmapTable, error) {
 
 	// Process the encoding subtables. Records sharing a subtable offset and
 	// rune decoding reuse one parse, and parsing stops once the subtables
-	// parsed so far map more than maxCmapMappings codes.
+	// parsed so far cost more than maxCmapCost.
 	type parsedKey struct {
 		offset   offset32
 		encoding cmapEncoding
 	}
 	parsed := map[parsedKey]*cmapSubtable{}
-	mappings := 0
+	cost := 0
 	for _, enc := range t.encodingRecords {
 		pk := parsedKey{enc.offset, getCmapEncoding(int(enc.platformID), int(enc.encodingID))}
 		if prev, ok := parsed[pk]; ok {
@@ -90,8 +93,8 @@ func (f *font) parseCmap(r *byteReader) (*cmapTable, error) {
 			t.subtableKeys = append(t.subtableKeys, key)
 			continue
 		}
-		if mappings > maxCmapMappings {
-			logrus.Debugf("cmap subtables already map %d codes, skipping the rest", mappings)
+		if cost > maxCmapCost {
+			logrus.Debugf("cmap subtables already cost %d, skipping the rest", cost)
 			break
 		}
 
@@ -129,7 +132,7 @@ func (f *font) parseCmap(r *byteReader) (*cmapTable, error) {
 		}
 		if cmap != nil {
 			parsed[pk] = cmap
-			mappings += len(cmap.cmap)
+			cost += len(cmap.charcodeToGID) + len(cmap.runes)
 			key := fmt.Sprintf("%d,%d,%d", format, enc.platformID, enc.encodingID)
 			t.subtables[key] = cmap
 			t.subtableKeys = append(t.subtableKeys, key)

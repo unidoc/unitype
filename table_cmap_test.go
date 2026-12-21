@@ -411,7 +411,7 @@ func TestParseCmap_SharedSubtable(t *testing.T) {
 }
 
 // TestParseCmap_TotalMappingsCapped asserts parsing stops once distinct
-// subtables have mapped more than maxCmapMappings codes.
+// subtables cost more than maxCmapCost.
 func TestParseCmap_TotalMappingsCapped(t *testing.T) {
 	var records [][3]uint16
 	var subtables [][]byte
@@ -421,6 +421,21 @@ func TestParseCmap_TotalMappingsCapped(t *testing.T) {
 	}
 	cmap, _ := parseCmapBytes(t, cmapTableBytes(records, subtables...), 0xFFFF)
 	assert.Len(t, cmap.subtableKeys, 2, "the first subtable fits the cap; the second passes it; the rest are skipped")
+}
+
+// TestParseCmap_ManyTinySubtablesCapped asserts the cap charges each subtable
+// for its per-glyph arrays, so many distinct subtables that each map one code
+// can't allocate those arrays without bound.
+func TestParseCmap_ManyTinySubtablesCapped(t *testing.T) {
+	var records [][3]uint16
+	var subtables [][]byte
+	for i := uint16(0); i < 2000; i++ {
+		records = append(records, [3]uint16{3, 10, i})
+		subtables = append(subtables, cmap12Bytes([3]uint32{'a', 'a', 1}))
+	}
+	cmap, alloc := parseCmapBytes(t, cmapTableBytes(records, subtables...), 0xFFFF)
+	assert.Less(t, len(cmap.subtableKeys), 40)
+	assert.Less(t, alloc, uint64(128<<20))
 }
 
 // TestWriteCmap_SkippedSubtable asserts a cmap whose parse skipped an
