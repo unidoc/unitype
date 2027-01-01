@@ -139,28 +139,50 @@ var lookupOrder = [...]struct {
 // Unicode ones, then Windows symbol and Macintosh Roman. Symbol fonts have
 // their characters at U+F000-U+F0FF, and are also searched there for U+0000-U+00FF.
 func (f *Font) LookupRunes(runes []rune) []GlyphIndex {
-	var maps [len(lookupOrder)]map[rune]GlyphIndex
-	for i, id := range lookupOrder {
-		maps[i] = f.GetCmap(id.platformID, id.encodingID)
-	}
-
+	cmaps := f.lookupCmaps()
 	var indices []GlyphIndex
 	for _, r := range runes {
-		index := GlyphIndex(0)
-		for i, cmap := range maps {
-			index = cmap[r]
-			if index == 0 && lookupOrder[i].symbol && 0 <= r && r <= maxSymbolCode {
-				index = cmap[symbolRuneOffset+r]
-			}
-			if index != 0 {
-				break
-			}
-		}
-		indices = append(indices, index)
+		indices = append(indices, cmaps.lookup(r))
 	}
 	logrus.Debugf("Runes: %+v %s", runes, string(runes))
 	logrus.Debugf("GIDs: %+v", indices)
 	return indices
+}
+
+// lookupCmaps holds the cmap subtables of a font in lookupOrder, nil for those
+// the font does not have.
+type lookupCmaps [len(lookupOrder)]map[rune]GlyphIndex
+
+// lookupCmaps returns the subtables that GetCmap returns for lookupOrder. It
+// goes through the subtables of the font once.
+func (f *Font) lookupCmaps() lookupCmaps {
+	var cmaps lookupCmaps
+	if f.cmap == nil {
+		return cmaps
+	}
+	for _, key := range f.cmap.subtableKeys {
+		subt := f.cmap.subtables[key]
+		for i, id := range lookupOrder {
+			if cmaps[i] == nil && subt.platformID == id.platformID && subt.encodingID == id.encodingID {
+				cmaps[i] = subt.cmap
+			}
+		}
+	}
+	return cmaps
+}
+
+// lookup returns the glyph of `r` in the first subtable that has one, or 0.
+func (cmaps *lookupCmaps) lookup(r rune) GlyphIndex {
+	for i, cmap := range cmaps {
+		index := cmap[r]
+		if index == 0 && lookupOrder[i].symbol && 0 <= r && r <= maxSymbolCode {
+			index = cmap[symbolRuneOffset+r]
+		}
+		if index != 0 {
+			return index
+		}
+	}
+	return 0
 }
 
 // SubsetKeepRunes prunes data for all GIDs except the ones corresponding to `runes`.  The GIDs are
@@ -331,13 +353,14 @@ func (f *Font) SubsetKeepIndices(indices []GlyphIndex) (*Font, error) {
 // also when the font has other Unicode subtables (ISO 32000-1, 9.6.6.4), so
 // text can show either glyph.
 func (f *Font) macintoshAlternates(included map[GlyphIndex]struct{}) []GlyphIndex {
+	cmaps := f.lookupCmaps()
 	windows := f.GetCmap(platformIDWindows, 1)
 	var alternates []GlyphIndex
 	for r, gid := range f.GetCmap(platformIDMacintosh, 0) {
 		if gid == 0 || windows[r] != 0 {
 			continue
 		}
-		preferred := f.LookupRunes([]rune{r})[0]
+		preferred := cmaps.lookup(r)
 		if _, has := included[preferred]; has && preferred != gid {
 			alternates = append(alternates, gid)
 		}

@@ -143,3 +143,14 @@ func TestSubsetKeepIndices_MacintoshAlternate(t *testing.T) {
 		assert.Empty(t, sub.glyf.descs[other].raw, "%v", id)
 	}
 }
+
+// TestMacintoshAlternates_Allocs asserts the subtables to look up characters
+// in are not resolved for each character of the Macintosh Roman subtable.
+func TestMacintoshAlternates_Allocs(t *testing.T) {
+	fnt := lookupFont(t, lookupTable{0, 3, ' ', '~', 1}, lookupTable{1, 0, ' ', '~', 2})
+	included := map[GlyphIndex]struct{}{99: {}}
+	allocs := testing.AllocsPerRun(10, func() {
+		assert.Empty(t, fnt.macintoshAlternates(included))
+	})
+	assert.Less(t, allocs, 10.0, "for %d characters", '~'-' '+1)
+}
