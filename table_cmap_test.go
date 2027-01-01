@@ -417,7 +417,7 @@ func TestParseCmap_TotalMappingsCapped(t *testing.T) {
 	var records [][3]uint16
 	var subtables [][]byte
 	for i := uint16(0); i < 5; i++ {
-		records = append(records, [3]uint16{3, 10, i})
+		records = append(records, [3]uint16{0, i, i})
 		subtables = append(subtables, wideCmap12())
 	}
 	cmap, _ := parseCmapBytes(t, cmapTableBytes(records, subtables...), 0xFFFF)
@@ -431,7 +431,7 @@ func TestParseCmap_ManyTinySubtablesCapped(t *testing.T) {
 	var records [][3]uint16
 	var subtables [][]byte
 	for i := uint16(0); i < 2000; i++ {
-		records = append(records, [3]uint16{3, 10, i})
+		records = append(records, [3]uint16{0, i, i})
 		subtables = append(subtables, cmap12Bytes([3]uint32{'a', 'a', 1}))
 	}
 	cmap, alloc := parseCmapBytes(t, cmapTableBytes(records, subtables...), 0xFFFF)
@@ -626,6 +626,64 @@ func TestGetCmap_SameEncoding(t *testing.T) {
 	}
 }
 
+// cmap6Bytes encodes a format 6 subtable body (after the format field) for
+// `language`, mapping the character codes from `first` to `glyphs`.
+func cmap6Bytes(language, first uint16, glyphs ...uint16) []byte {
+	var buf bytes.Buffer
+	n := uint16(len(glyphs))
+	_ = binary.Write(&buf, binary.BigEndian, append([]uint16{10 + 2*n, language, first, n}, glyphs...))
+	return buf.Bytes()
+}
+
+// TestCmap_Languages asserts the first subtable is used when a font has
+// several of a format and encoding for different languages, and that the cmap
+// table written for it is valid and has the same lookups.
+func TestCmap_Languages(t *testing.T) {
+	data := cmapTableBytes([][3]uint16{{0, 3, 0}, {1, 0, 1}, {1, 0, 2}, {1, 0, 3}},
+		cmap12Bytes([3]uint32{'a', 'c', 1}),
+		cmap6Bytes(0, 'A', 4, 5), cmap6Bytes(3, 'A', 6, 7), cmap6Bytes(38, 'A', 8, 9))
+	for rec := 1; rec <= 3; rec++ {
+		setSubtableFormat(data, rec, 6)
+	}
+	cmap, _ := parseCmapBytes(t, data, 10)
+	mac := map[rune]GlyphIndex{'A': 4, 'B': 5}
+	check := func(cmap *cmapTable) {
+		fnt := &Font{font: &font{cmap: cmap}}
+		assert.Equal(t, mac, fnt.GetCmap(1, 0))
+		assert.Equal(t, []GlyphIndex{1, 4, 5}, fnt.LookupRunes([]rune("aAB")))
+		assert.Equal(t, []string{"12,0,3", "6,1,0"}, cmap.subtableKeys)
+	}
+	check(cmap)
+
+	var buf bytes.Buffer
+	w := newByteWriter(&buf)
+	require.NoError(t, (&font{cmap: cmap}).writeCmap(w))
+	require.NoError(t, w.flush())
+	written := buf.Bytes()
+	require.Equal(t, uint16(2), binary.BigEndian.Uint16(written[2:]), "numTables")
+	// The subtables follow the encoding records, one after the other.
+	first := uint32(4 + 2*8)
+	assert.Equal(t, first, binary.BigEndian.Uint32(written[4+4:]))
+	assert.Equal(t, first+16+12, binary.BigEndian.Uint32(written[4+8+4:]))
+	assert.Len(t, written, int(first)+16+12+10+2*2)
+	reparsed, _ := parseCmapBytes(t, written, 10)
+	check(reparsed)
+}
+
+// TestParseCmap_RepeatedRecords asserts encoding records that repeat an
+// encoding, with the same subtable or others, add no subtables to search.
+func TestParseCmap_RepeatedRecords(t *testing.T) {
+	records := [][3]uint16{{1, 0, 0}}
+	for len(records) < 0xFFFF {
+		records = append(records, [3]uint16{3, 1, uint16(1 + len(records)%2)})
+	}
+	data := cmapTableBytes(records, cmap12Bytes([3]uint32{'a', 'c', 1}), cmap12Bytes([3]uint32{'a', 'c', 4}), cmap12Bytes([3]uint32{'a', 'c', 7}))
+	cmap, _ := parseCmapBytes(t, data, 10)
+	assert.Equal(t, []string{"12,1,0", "12,3,1"}, cmap.subtableKeys)
+	assert.Len(t, cmap.subtables, 2)
+	assert.Equal(t, []GlyphIndex{7}, (&Font{font: &font{cmap: cmap}}).LookupRunes([]rune("a")))
+}
+
 // TestParseCmapFormat0_MatchesUnicode asserts the format 0 subtable of a real
 // font agrees with its Unicode subtable.
 func TestParseCmapFormat0_MatchesUnicode(t *testing.T) {
@@ -652,15 +710,15 @@ func TestParseCmapFormat6_GlyphRange(t *testing.T) {
 	assert.Equal(t, map[CharCode]GlyphIndex{'A': 9, 'C': 2}, st.charcodeToGID)
 }
 
-// overlappingCmap returns a cmap table of `n` subtables, each for the encoding
-// (platformID, encodingID) and starting `len(header)` bytes after the previous
-// one. The last one is followed by `tail`, which they all extend into.
+// overlappingCmap returns a cmap table of `n` subtables, for the encodings of
+// the platform from `encodingID` and each starting `len(header)` bytes after the
+// previous one. The last one is followed by `tail`, which they all extend into.
 func overlappingCmap(platformID, encodingID uint16, n int, header, tail []byte) []byte {
 	var buf bytes.Buffer
 	w := func(v interface{}) { _ = binary.Write(&buf, binary.BigEndian, v) }
 	w([]uint16{0, uint16(n)})
 	for i := 0; i < n; i++ {
-		w([]uint16{platformID, encodingID})
+		w([]uint16{platformID, encodingID + uint16(i)})
 		w(uint32(4 + 8*n + i*len(header)))
 	}
 	w(bytes.Repeat(header, n))
@@ -674,7 +732,7 @@ func overlappingCmap(platformID, encodingID uint16, n int, header, tail []byte) 
 func TestParse_Format6OutOfRangeGlyphsAlloc(t *testing.T) {
 	header := []byte{0, 6, 0, 10, 0, 0, 0, 0, 0xFF, 0xFF} // format, length, language, firstCode, entryCount
 	glyphs := bytes.Repeat([]byte{0xFF}, 2*0xFFFF)
-	for _, enc := range [][2]uint16{{1, 0}, {3, 3}} {
+	for _, enc := range [][2]uint16{{1, 0}, {3, 11}} {
 		cmap := overlappingCmap(enc[0], enc[1], 40, header, glyphs)
 		data := readTestFont(t, "testdata/roboto/Roboto-Regular.ttf")
 		rec := tableRecordPos(t, data, "cmap")

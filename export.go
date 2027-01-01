@@ -79,12 +79,15 @@ func ValidateFile(filePath string) error {
 
 // GetCmap returns the specific cmap specified by `platformID` and platform-specific `encodingID`.
 // If not available, nil is returned. Used in PDF for decoding.
+// If the font has several, the first is returned. In Macintosh fonts with one for each of several
+// languages, that is the one that is not specific to a language, if there is one.
 func (f *Font) GetCmap(platformID, encodingID int) map[rune]GlyphIndex {
 	if f.cmap == nil {
 		return nil
 	}
 
-	// In the order of the encoding records, so that the first is used if several match.
+	// In the order of the encoding records, so that the first is used if
+	// subtables of several formats match.
 	for _, key := range f.cmap.subtableKeys {
 		subt := f.cmap.subtables[key]
 		if subt.platformID == platformID && subt.encodingID == encodingID {
