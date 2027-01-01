@@ -110,3 +110,36 @@ func TestSubsetFirst_CmapFormat0(t *testing.T) {
 	want['A'], want[0xFF] = 3, 2
 	assert.Equal(t, want, got)
 }
+
+// TestSubsetKeepIndices_MacintoshAlternate asserts a subset keeps the glyph that
+// the Macintosh Roman subtable has for a kept character as well as the one that
+// LookupRunes returns, unless the character is in the (3,1) subtable.
+func TestSubsetKeepIndices_MacintoshAlternate(t *testing.T) {
+	const preferred, alternate, other = 40, 60, 50
+	for _, tcase := range []struct {
+		platformID, encodingID uint16
+		keepsAlternate         bool
+	}{
+		{0, 3, true},
+		{3, 0, true},
+		{3, 1, false},
+	} {
+		fnt, err := ParseFile("testdata/roboto/Roboto-Regular.ttf")
+		require.NoError(t, err)
+		fnt.cmap = lookupFont(t,
+			lookupTable{tcase.platformID, tcase.encodingID, 'A', 'A', preferred},
+			lookupTable{1, 0, 'A', 'B', alternate},
+		).cmap
+		for _, gid := range []int{preferred, alternate, other} {
+			require.NotEmpty(t, fnt.glyf.descs[gid].raw)
+		}
+
+		// Glyph 70 is kept so that the subset has all glyphs up to it.
+		sub, err := fnt.SubsetKeepIndices(append(fnt.LookupRunes([]rune("A")), 70))
+		require.NoError(t, err)
+		id := []uint16{tcase.platformID, tcase.encodingID}
+		assert.NotEmpty(t, sub.glyf.descs[preferred].raw, "%v", id)
+		assert.Equal(t, tcase.keepsAlternate, len(sub.glyf.descs[alternate].raw) > 0, "%v", id)
+		assert.Empty(t, sub.glyf.descs[other].raw, "%v", id)
+	}
+}

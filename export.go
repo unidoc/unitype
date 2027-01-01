@@ -170,6 +170,9 @@ func (f *Font) SubsetKeepRunes(runes []rune) (*Font, error) {
 // SubsetKeepIndices prunes data for all GIDs outside of `indices`. The GIDs are maintained.
 // This typically works well and is a simple way to prune most of the unnecessary data as the
 // glyf table is usually the biggest by far.
+//
+// A glyph that the Macintosh Roman cmap subtable has for the same character as
+// one in `indices` is kept too, unless the font has the character in its (3,1) subtable.
 func (f *Font) SubsetKeepIndices(indices []GlyphIndex) (*Font, error) {
 	newfnt := font{}
 
@@ -177,6 +180,9 @@ func (f *Font) SubsetKeepIndices(indices []GlyphIndex) (*Font, error) {
 	// glyphs depending on other glyphs.
 	gidIncludedMap := make(map[GlyphIndex]struct{}, len(indices))
 	for _, gid := range indices {
+		gidIncludedMap[gid] = struct{}{}
+	}
+	for _, gid := range f.macintoshAlternates(gidIncludedMap) {
 		gidIncludedMap[gid] = struct{}{}
 	}
 
@@ -313,6 +319,27 @@ func (f *Font) SubsetKeepIndices(indices []GlyphIndex) (*Font, error) {
 	// Trim font down to only maximum needed glyphs without changing order.
 	maxNeededNum := int(maxgid) + 1
 	return subfnt.SubsetFirst(maxNeededNum)
+}
+
+// macintoshAlternates returns the glyphs that the Macintosh Roman cmap subtable
+// has for characters for which LookupRunes returns another glyph, in `included`.
+//
+// PDF viewers use that subtable for simple TrueType fonts without a (3,1) one,
+// also when the font has other Unicode subtables (ISO 32000-1, 9.6.6.4), so
+// text can show either glyph.
+func (f *Font) macintoshAlternates(included map[GlyphIndex]struct{}) []GlyphIndex {
+	windows := f.GetCmap(platformIDWindows, 1)
+	var alternates []GlyphIndex
+	for r, gid := range f.GetCmap(platformIDMacintosh, 0) {
+		if gid == 0 || windows[r] != 0 {
+			continue
+		}
+		preferred := f.LookupRunes([]rune{r})[0]
+		if _, has := included[preferred]; has && preferred != gid {
+			alternates = append(alternates, gid)
+		}
+	}
+	return alternates
 }
 
 // SubsetFirst creates a subset of `f` limited to only the first `numGlyphs` glyphs.
