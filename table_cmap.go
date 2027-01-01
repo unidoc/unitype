@@ -152,11 +152,10 @@ type cmapSubtable struct {
 	ctx interface{} // The specific subtable, e.g. cmapSubtableFormat0, etc.
 
 	// TODO: Need GID to rune map too? or just a list of runes (with length = numGlyphs, i.e. one rune per gid)
-	cmap                map[rune]GlyphIndex
-	runes               []rune
-	charcodes           []CharCode
-	charcodeToGID       map[CharCode]GlyphIndex
-	runeToCharcodeBytes map[rune][]byte // Quick for going rune -> encoded bytes (charcodes).
+	cmap          map[rune]GlyphIndex
+	runes         []rune
+	charcodes     []CharCode
+	charcodeToGID map[CharCode]GlyphIndex
 }
 
 // cmapSubtableFormat0 represents format 0: Byte encoding table.
@@ -164,7 +163,7 @@ type cmapSubtable struct {
 type cmapSubtableFormat0 struct {
 	length       uint16
 	language     uint16
-	glyphIDArray []uint8 // len = 256.
+	glyphIDArray []uint8 // len = 256. Glyph index for each character code.
 }
 
 func (f *font) parseCmapSubtableFormat0(r *byteReader, platformID, encodingID int) (*cmapSubtable, error) {
@@ -193,34 +192,40 @@ func (f *font) parseCmapSubtableFormat0(r *byteReader, platformID, encodingID in
 	//   The encoding determines the number of bytes per charcode and mapping to rune.
 	//   (cmapEncoder).
 	cmap := map[rune]GlyphIndex{}
+	// The runes and charcodes are indexed by glyph, which is below 256 here.
 	runes := make([]rune, len(st.glyphIDArray))
-	runeToCharcodeBytes := map[rune][]byte{}
 	charcodes := make([]CharCode, len(st.glyphIDArray))
 	charcodeToGID := map[CharCode]GlyphIndex{}
 
-	for glyphID, code := range st.glyphIDArray {
-		charcodeToGID[CharCode(code)] = GlyphIndex(glyphID)
-		codeBytes := runeDecoder.ToBytes(uint32(code))
-		r := runeDecoder.DecodeRune(codeBytes)
-		runes[glyphID] = r
-		charcodes[glyphID] = CharCode(code)
+	for i, glyphID := range st.glyphIDArray {
+		code, gid := CharCode(i), GlyphIndex(glyphID)
+		if gid == 0 {
+			// Unmapped (notdef).
+			continue
+		}
+		if int(gid) >= int(f.maxp.numGlyphs) {
+			logrus.Debugf("cmap format 0 code %d: gid >= numGlyphs (%d >= %d), skipping", code, gid, f.maxp.numGlyphs)
+			continue
+		}
+		r := runeDecoder.decodeCharcode(uint32(code))
+		runes[gid] = r
+		charcodes[gid] = code
+		charcodeToGID[code] = gid
 		if _, has := cmap[r]; !has {
 			// Avoid overwrite, if get same twice, use the earlier entry.
-			cmap[r] = GlyphIndex(glyphID)
-			runeToCharcodeBytes[r] = codeBytes
+			cmap[r] = gid
 		}
 	}
 
 	return &cmapSubtable{
-		format:              0,
-		platformID:          platformID,
-		encodingID:          encodingID,
-		cmap:                cmap,
-		runes:               runes,
-		runeToCharcodeBytes: runeToCharcodeBytes,
-		charcodes:           charcodes,
-		charcodeToGID:       charcodeToGID,
-		ctx:                 st,
+		format:        0,
+		platformID:    platformID,
+		encodingID:    encodingID,
+		cmap:          cmap,
+		runes:         runes,
+		charcodes:     charcodes,
+		charcodeToGID: charcodeToGID,
+		ctx:           st,
 	}, nil
 }
 
@@ -454,16 +459,31 @@ func (f *font) parseCmapSubtableFormat6(r *byteReader, platformID, encodingID in
 		return nil, err
 	}
 
+	// Codes with a glyph beyond those of the font are skipped. They do not count
+	// towards maxCmapCost, so they are neither logged nor decoded one by one.
+	inRange := 0
+	for _, gid := range st.glyphIDArray {
+		if int(gid) < int(f.maxp.numGlyphs) {
+			inRange++
+		}
+	}
+	if inRange < int(st.entryCount) {
+		logrus.Debugf("cmap format 6: skipping %d codes with gid >= numGlyphs (%d)", int(st.entryCount)-inRange, f.maxp.numGlyphs)
+	}
+
 	encoding := getCmapEncoding(platformID, encodingID)
 	runeDecoder := encoding.GetRuneDecoder()
 
 	cmap := map[rune]GlyphIndex{}
 	runes := make([]rune, st.entryCount)
 	charcodes := make([]CharCode, st.entryCount)
-	charcodeMap := make(map[CharCode]GlyphIndex, st.entryCount)
+	charcodeMap := make(map[CharCode]GlyphIndex, inRange)
 	for i := 0; i < int(st.entryCount); i++ {
 		gid := GlyphIndex(st.glyphIDArray[i])
 		code := st.firstCode + uint16(i)
+		if int(gid) >= int(f.maxp.numGlyphs) {
+			continue
+		}
 		r := runeDecoder.decodeCharcode(uint32(code))
 		runes[i] = r
 		charcodes[i] = CharCode(code)

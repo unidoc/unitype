@@ -405,11 +405,17 @@ func (f *Font) SubsetFirst(numGlyphs int) (*Font, error) {
 			subt := f.cmap.subtables[name]
 			switch t := subt.ctx.(type) {
 			case cmapSubtableFormat0:
-				for i := range t.glyphIDArray {
-					if i > numGlyphs {
-						t.glyphIDArray[i] = 0
+				// A copy, as `subt` belongs to the original font.
+				newt := t
+				newt.glyphIDArray = make([]uint8, len(t.glyphIDArray))
+				for code, gid := range t.glyphIDArray {
+					if int(gid) < numGlyphs {
+						newt.glyphIDArray[code] = gid
 					}
 				}
+				newsubt := *subt
+				newsubt.ctx = newt
+				subt = &newsubt
 			case cmapSubtableFormat4:
 				newt := cmapSubtableFormat4{}
 				// Generates a new table: going from glyph index 0 up to numGlyphs.

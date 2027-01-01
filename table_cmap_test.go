@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"runtime"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -98,7 +99,7 @@ func TestCmapTableReadWrite(t *testing.T) {
 					1,
 					0,
 					256,
-					105, //42645 - 42390 + 1, not counting notdefs
+					108, // runes that map to a glyph
 					map[rune]GlyphIndex{},
 				},
 				"4,3,1": {
@@ -458,4 +459,145 @@ func TestWriteCmap_SkippedSubtable(t *testing.T) {
 	reparsed, _ := parseCmapBytes(t, written, 10)
 	assert.Equal(t, cmap.subtableKeys, reparsed.subtableKeys)
 	assert.Equal(t, cmap.subtables["12,3,10"].cmap, reparsed.subtables["12,3,10"].cmap)
+}
+
+// cmap0Bytes encodes a format 0 subtable body (after the format field) mapping
+// the character codes in `glyphs` to glyphs, and all other codes to glyph 0.
+func cmap0Bytes(glyphs map[byte]uint8) []byte {
+	b := make([]byte, 4+256)
+	binary.BigEndian.PutUint16(b, 262)
+	for code, gid := range glyphs {
+		b[4+int(code)] = gid
+	}
+	return b
+}
+
+// setSubtableFormat sets the format of the subtable that encoding record
+// `rec` of the cmap table `data` points at.
+func setSubtableFormat(data []byte, rec int, format uint16) {
+	off := binary.BigEndian.Uint32(data[4+8*rec+4:])
+	binary.BigEndian.PutUint16(data[off:], format)
+}
+
+// macCmap returns a cmap table of a Macintosh Roman format 0 subtable mapping
+// `glyphs`, followed by a (0,3) format 12 subtable mapping `groups`.
+func macCmap(glyphs map[byte]uint8, groups ...[3]uint32) []byte {
+	data := cmapTableBytes([][3]uint16{{1, 0, 0}, {0, 3, 1}}, cmap0Bytes(glyphs), cmap12Bytes(groups...))
+	setSubtableFormat(data, 0, 0)
+	return data
+}
+
+// TestParseCmapFormat0 asserts a format 0 subtable maps character codes to
+// glyphs. Codes without a glyph of the font are unmapped.
+func TestParseCmapFormat0(t *testing.T) {
+	// 0x80 is Ä and 0xCA is a no-break space in Macintosh Roman.
+	cmap, _ := parseCmapBytes(t, macCmap(map[byte]uint8{'A': 3, 'B': 9, 'C': 10, ' ': 1, 0x80: 4, 0xCA: 1}), 10)
+	st := cmap.subtables["0,1,0"]
+	require.NotNil(t, st)
+
+	assert.Equal(t, map[rune]GlyphIndex{'A': 3, 'B': 9, ' ': 1, 'Ä': 4, '\u00A0': 1}, st.cmap)
+	assert.Equal(t, map[CharCode]GlyphIndex{'A': 3, 'B': 9, ' ': 1, 0x80: 4, 0xCA: 1}, st.charcodeToGID)
+	assert.Equal(t, 'Ä', st.runes[4])
+	assert.Equal(t, CharCode(0x80), st.charcodes[4])
+}
+
+// TestParseCmapFormat0_SameRune asserts the lowest code that has a glyph is
+// used for a rune that several codes decode to.
+func TestParseCmapFormat0_SameRune(t *testing.T) {
+	// (3,5) has no decoder, so the codes from 0x80 all decode to utf8.RuneError.
+	data := cmapTableBytes([][3]uint16{{3, 5, 0}}, cmap0Bytes(map[byte]uint8{0x81: 7, 0x82: 5}))
+	setSubtableFormat(data, 0, 0)
+	cmap, _ := parseCmapBytes(t, data, 10)
+	st := cmap.subtables["0,3,5"]
+	require.NotNil(t, st)
+
+	assert.Equal(t, map[rune]GlyphIndex{utf8.RuneError: 7}, st.cmap)
+	assert.Equal(t, map[CharCode]GlyphIndex{0x81: 7, 0x82: 5}, st.charcodeToGID)
+}
+
+// TestLookupRunes_Format0 asserts runes are looked up in a format 0 subtable,
+// and in the subtables after it when it has no glyph for them.
+func TestLookupRunes_Format0(t *testing.T) {
+	data := macCmap(map[byte]uint8{'A': 3, 'C': 10}, [3]uint32{'A', 'D', 5})
+	cmap, _ := parseCmapBytes(t, data, 10)
+	fnt := &Font{font: &font{cmap: cmap}}
+
+	assert.Equal(t, []GlyphIndex{3, 6, 7, 8, 0}, fnt.LookupRunes([]rune("ABCDE")))
+}
+
+// TestParseCmapFormat0_MatchesUnicode asserts the format 0 subtable of a real
+// font agrees with its Unicode subtable.
+func TestParseCmapFormat0_MatchesUnicode(t *testing.T) {
+	fnt, err := ParseFile("testdata/wts11.ttf")
+	require.NoError(t, err)
+	mac, uni := fnt.GetCmap(1, 0), fnt.GetCmap(3, 1)
+	for r := '!'; r <= '~'; r++ {
+		assert.NotZero(t, mac[r], "%c", r)
+		assert.Equal(t, uni[r], mac[r], "%c", r)
+	}
+}
+
+// TestParseCmapFormat6_GlyphRange asserts codes that a format 6 subtable maps
+// beyond the glyphs of the font are unmapped.
+func TestParseCmapFormat6_GlyphRange(t *testing.T) {
+	// The codes 'A' to 'C' map to glyphs 9, 10 and 2.
+	data := cmapTableBytes([][3]uint16{{1, 0, 0}}, []byte{0, 16, 0, 0, 0, 'A', 0, 3, 0, 9, 0, 10, 0, 2})
+	setSubtableFormat(data, 0, 6)
+	cmap, _ := parseCmapBytes(t, data, 10)
+	st := cmap.subtables["6,1,0"]
+	require.NotNil(t, st)
+
+	assert.Equal(t, map[rune]GlyphIndex{'A': 9, 'C': 2}, st.cmap)
+	assert.Equal(t, map[CharCode]GlyphIndex{'A': 9, 'C': 2}, st.charcodeToGID)
+}
+
+// overlappingCmap returns a cmap table of `n` subtables, each for the encoding
+// (platformID, encodingID) and starting `len(header)` bytes after the previous
+// one. The last one is followed by `tail`, which they all extend into.
+func overlappingCmap(platformID, encodingID uint16, n int, header, tail []byte) []byte {
+	var buf bytes.Buffer
+	w := func(v interface{}) { _ = binary.Write(&buf, binary.BigEndian, v) }
+	w([]uint16{0, uint16(n)})
+	for i := 0; i < n; i++ {
+		w([]uint16{platformID, encodingID})
+		w(uint32(4 + 8*n + i*len(header)))
+	}
+	w(bytes.Repeat(header, n))
+	w(tail)
+	return buf.Bytes()
+}
+
+// TestParse_Format6OutOfRangeGlyphsAlloc asserts a font with overlapping
+// format 6 subtables that only have glyphs beyond those of the font is parsed
+// without allocating for each of their codes.
+func TestParse_Format6OutOfRangeGlyphsAlloc(t *testing.T) {
+	header := []byte{0, 6, 0, 10, 0, 0, 0, 0, 0xFF, 0xFF} // format, length, language, firstCode, entryCount
+	glyphs := bytes.Repeat([]byte{0xFF}, 2*0xFFFF)
+	for _, enc := range [][2]uint16{{1, 0}, {3, 3}} {
+		cmap := overlappingCmap(enc[0], enc[1], 40, header, glyphs)
+		data := readTestFont(t, "testdata/roboto/Roboto-Regular.ttf")
+		rec := tableRecordPos(t, data, "cmap")
+		binary.BigEndian.PutUint32(data[rec+8:], uint32(len(data)))
+		binary.BigEndian.PutUint32(data[rec+12:], uint32(len(cmap)))
+		data = append(data, cmap...)
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		fnt, err := Parse(bytes.NewReader(data))
+		runtime.ReadMemStats(&after)
+		require.NoError(t, err)
+		assert.NotEmpty(t, fnt.cmap.subtableKeys)
+		assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<20), "encoding %v", enc)
+	}
+}
+
+// TestParseCmapFormat0_OverlappingAlloc asserts the allocations for many
+// overlapping format 0 subtables stay bounded.
+func TestParseCmapFormat0_OverlappingAlloc(t *testing.T) {
+	// Format 0 is followed by 14 bytes that are glyph 1 for the subtables before it.
+	header := append([]byte{0, 0}, bytes.Repeat([]byte{1}, 14)...)
+	data := overlappingCmap(1, 0, 5600, header, bytes.Repeat([]byte{1}, 6+256))
+	cmap, alloc := parseCmapBytes(t, data, 100)
+	assert.NotEmpty(t, cmap.subtableKeys)
+	assert.Less(t, alloc, uint64(96<<20))
 }
