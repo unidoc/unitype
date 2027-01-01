@@ -84,7 +84,9 @@ func (f *Font) GetCmap(platformID, encodingID int) map[rune]GlyphIndex {
 		return nil
 	}
 
-	for _, subt := range f.cmap.subtables {
+	// In the order of the encoding records, so that the first is used if several match.
+	for _, key := range f.cmap.subtableKeys {
+		subt := f.cmap.subtables[key]
 		if subt.platformID == platformID && subt.encodingID == encodingID {
 			return subt.cmap
 		}
@@ -93,25 +95,61 @@ func (f *Font) GetCmap(platformID, encodingID int) map[rune]GlyphIndex {
 	return nil
 }
 
+const (
+	// symbolRuneOffset is where symbol fonts have their character codes
+	// 0x00-0xFF in the Windows symbol subtable: at U+F000-U+F0FF.
+	symbolRuneOffset = 0xF000
+	maxSymbolCode    = 0xFF
+)
+
+// lookupOrder lists the cmap subtables that LookupRunes searches, in order.
+//
+// The Unicode subtables are in the order HarfBuzz prefers them. Those with
+// 32-bit codes are first: the OpenType specification wants them used, and
+// their characters to be a superset of those in the 16-bit ones.
+//
+// The symbol subtable is next, as its codes are not Unicode. Macintosh Roman
+// is last, as its at most 256 characters may have other glyphs than in the
+// Unicode subtables.
+//
+// (0,5) is left out, as it holds variation sequences and not characters.
+var lookupOrder = [...]struct {
+	platformID, encodingID int
+	symbol                 bool
+}{
+	{platformID: platformIDWindows, encodingID: 10},
+	{platformID: platformIDUnicode, encodingID: 6},
+	{platformID: platformIDUnicode, encodingID: 4},
+	{platformID: platformIDWindows, encodingID: 1},
+	{platformID: platformIDUnicode, encodingID: 3},
+	{platformID: platformIDUnicode, encodingID: 2},
+	{platformID: platformIDUnicode, encodingID: 1},
+	{platformID: platformIDUnicode, encodingID: 0},
+	{platformID: platformIDWindows, encodingID: 0, symbol: true},
+	{platformID: platformIDMacintosh, encodingID: 0},
+}
+
 // LookupRunes looks up each rune in `rune` and returns a matching slice of glyph indices.
 // When a rune is not found, a GID of 0 is used (notdef).
+//
+// The cmap subtables are searched for a glyph other than notdef: first the
+// Unicode ones, then Windows symbol and Macintosh Roman. Symbol fonts have
+// their characters at U+F000-U+F0FF, and are also searched there for U+0000-U+00FF.
 func (f *Font) LookupRunes(runes []rune) []GlyphIndex {
-	var maps []map[rune]GlyphIndex
-	// Search order (3,1), (1,0), (0,3), (3,10).
-	maps = append(maps,
-		f.GetCmap(3, 1),
-		f.GetCmap(1, 0),
-		f.GetCmap(0, 3),
-		f.GetCmap(3, 10),
-	)
+	var maps [len(lookupOrder)]map[rune]GlyphIndex
+	for i, id := range lookupOrder {
+		maps[i] = f.GetCmap(id.platformID, id.encodingID)
+	}
 
 	var indices []GlyphIndex
 	for _, r := range runes {
 		index := GlyphIndex(0)
-		for _, cmap := range maps {
-			ind, has := cmap[r]
-			if has {
-				index = ind
+		for i, cmap := range maps {
+			index = cmap[r]
+			if index == 0 && lookupOrder[i].symbol && 0 <= r && r <= maxSymbolCode {
+				index = cmap[symbolRuneOffset+r]
+			}
+			if index != 0 {
 				break
 			}
 		}

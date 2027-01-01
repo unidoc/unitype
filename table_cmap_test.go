@@ -403,7 +403,7 @@ func wideCmap12() []byte {
 func TestParseCmap_SharedSubtable(t *testing.T) {
 	var records [][3]uint16
 	for enc := uint16(0); enc < 20; enc++ {
-		records = append(records, [3]uint16{0, enc, 0}) // platform 0: all decode as UCS-2
+		records = append(records, [3]uint16{0, enc, 0}) // platform 0: all decode as UCS-4
 	}
 	cmap, alloc := parseCmapBytes(t, cmapTableBytes(records, wideCmap12()), 0xFFFF)
 	assert.Len(t, cmap.subtableKeys, 20)
@@ -515,14 +515,115 @@ func TestParseCmapFormat0_SameRune(t *testing.T) {
 	assert.Equal(t, map[CharCode]GlyphIndex{0x81: 7, 0x82: 5}, st.charcodeToGID)
 }
 
-// TestLookupRunes_Format0 asserts runes are looked up in a format 0 subtable,
-// and in the subtables after it when it has no glyph for them.
+// lookupTable is a cmap subtable of the font made by lookupFont. It maps the
+// runes from `first` to consecutive glyphs from `glyph`.
+type lookupTable struct {
+	platformID, encodingID uint16
+	first, last            rune
+	glyph                  uint32
+}
+
+// lookupFont returns a font of 100 glyphs with the format 12 subtables `tables`.
+func lookupFont(t *testing.T, tables ...lookupTable) *Font {
+	t.Helper()
+	var records [][3]uint16
+	var subtables [][]byte
+	for i, st := range tables {
+		records = append(records, [3]uint16{st.platformID, st.encodingID, uint16(i)})
+		subtables = append(subtables, cmap12Bytes([3]uint32{uint32(st.first), uint32(st.last), st.glyph}))
+	}
+	cmap, _ := parseCmapBytes(t, cmapTableBytes(records, subtables...), 100)
+	return &Font{font: &font{cmap: cmap}}
+}
+
+// TestLookupRunes_Order asserts which subtable is used when several map a rune.
+func TestLookupRunes_Order(t *testing.T) {
+	order := [][2]uint16{{3, 10}, {0, 6}, {0, 4}, {3, 1}, {0, 3}, {0, 2}, {0, 1}, {0, 0}, {3, 0}, {1, 0}}
+	// Subtables are in the font in the reverse order.
+	var tables []lookupTable
+	for i := len(order) - 1; i >= 0; i-- {
+		tables = append(tables, lookupTable{order[i][0], order[i][1], 'A', 'A', uint32(i + 1)})
+	}
+	for i, id := range order {
+		fnt := lookupFont(t, tables[:len(tables)-i]...)
+		assert.Equal(t, []GlyphIndex{GlyphIndex(i + 1)}, fnt.LookupRunes([]rune("A")), "(%d,%d) is first", id[0], id[1])
+	}
+}
+
+// TestLookupRunes_UnicodePlatform asserts runes that Macintosh Roman lacks are
+// found in a Unicode platform subtable, and those in both have its glyph.
+func TestLookupRunes_UnicodePlatform(t *testing.T) {
+	for enc := uint16(0); enc <= 6; enc++ {
+		fnt := lookupFont(t, lookupTable{0, enc, 'a', 'ž', 1 /* 'a' */}, lookupTable{1, 0, 'a', 'b', 50})
+		if enc == 5 {
+			// Variation sequences.
+			assert.Equal(t, []GlyphIndex{50, 51, 0}, fnt.LookupRunes([]rune("abc")))
+			continue
+		}
+		assert.Equal(t, []GlyphIndex{1, 2, 3, 'z' - 'a' + 1}, fnt.LookupRunes([]rune("abcz")), "(0,%d)", enc)
+	}
+
+	fnt := lookupFont(t, lookupTable{0, 1, 'Ā', 'ő', 1}, lookupTable{1, 0, 'A', 'Z', 90})
+	assert.Equal(t, []GlyphIndex{1, 'ć' - 'Ā' + 1, 'ő' - 'Ā' + 1, 90}, fnt.LookupRunes([]rune("ĀćőA")))
+}
+
+// TestLookupRunes_Supplementary asserts runes beyond the Basic Multilingual
+// Plane are found in a Unicode platform subtable, and only as themselves.
+func TestLookupRunes_Supplementary(t *testing.T) {
+	for _, enc := range []uint16{4, 6} {
+		fnt := lookupFont(t, lookupTable{0, enc, 0x1F600, 0x1F602, 7})
+		assert.Equal(t, []GlyphIndex{7, 9, 0}, fnt.LookupRunes([]rune{0x1F600, 0x1F602, 0xF600}), "(0,%d)", enc)
+	}
+}
+
+// TestLookupRunes_Symbol asserts the characters of a symbol font are found at
+// U+F000-U+F0FF, and by their character code.
+func TestLookupRunes_Symbol(t *testing.T) {
+	// 'Ä' has the character code 0xC4 in the symbol subtable and 0x80 in Macintosh Roman.
+	fnt := lookupFont(t, lookupTable{1, 0, 0x80, 0x80, 99}, lookupTable{3, 0, 0xF020, 0xF0FF, 0})
+	assert.Equal(t, []GlyphIndex{0x21, 0x21, 0, 0}, fnt.LookupRunes([]rune{0xF041, 'A', 0xF100, 0x100}))
+
+	fnt = lookupFont(t, lookupTable{1, 0, 0x80, 0x80, 99}, lookupTable{3, 0, 0xF0C4, 0xF0C4, 5})
+	assert.Equal(t, []GlyphIndex{5, 5}, fnt.LookupRunes([]rune{'Ä', 0xF0C4}))
+
+	// The offset applies to the symbol subtable only.
+	fnt = lookupFont(t, lookupTable{3, 1, 0xF041, 0xF041, 5})
+	assert.Equal(t, []GlyphIndex{0, 5}, fnt.LookupRunes([]rune{'A', 0xF041}))
+}
+
+// TestLookupRunes_Notdef asserts a rune that a subtable maps to glyph 0 is
+// looked up in the subtables after it.
+func TestLookupRunes_Notdef(t *testing.T) {
+	// The format 6 subtable maps the codes 'A' to 'C' to glyphs 9, 0 and 2.
+	data := cmapTableBytes([][3]uint16{{3, 1, 0}, {1, 0, 1}},
+		[]byte{0, 16, 0, 0, 0, 'A', 0, 3, 0, 9, 0, 0, 0, 2}, cmap0Bytes(map[byte]uint8{'A': 3, 'B': 4}))
+	setSubtableFormat(data, 0, 6)
+	setSubtableFormat(data, 1, 0)
+	cmap, _ := parseCmapBytes(t, data, 10)
+	fnt := &Font{font: &font{cmap: cmap}}
+	assert.Equal(t, []GlyphIndex{9, 4, 2, 0}, fnt.LookupRunes([]rune("ABCD")))
+}
+
+// TestLookupRunes_Format0 asserts runes that the Unicode subtable lacks are
+// looked up in a Macintosh Roman format 0 subtable.
 func TestLookupRunes_Format0(t *testing.T) {
-	data := macCmap(map[byte]uint8{'A': 3, 'C': 10}, [3]uint32{'A', 'D', 5})
+	data := macCmap(map[byte]uint8{'@': 2, 'A': 3, 0x80: 4}, [3]uint32{'A', 'D', 5})
 	cmap, _ := parseCmapBytes(t, data, 10)
 	fnt := &Font{font: &font{cmap: cmap}}
 
-	assert.Equal(t, []GlyphIndex{3, 6, 7, 8, 0}, fnt.LookupRunes([]rune("ABCDE")))
+	assert.Equal(t, []GlyphIndex{2, 5, 8, 4, 0}, fnt.LookupRunes([]rune("@ADÄE")))
+}
+
+// TestGetCmap_SameEncoding asserts the first subtable is returned when the
+// font has several for an encoding.
+func TestGetCmap_SameEncoding(t *testing.T) {
+	data := cmapTableBytes([][3]uint16{{1, 0, 0}, {1, 0, 1}}, cmap0Bytes(map[byte]uint8{'A': 3}), cmap12Bytes([3]uint32{'A', 'A', 5}))
+	setSubtableFormat(data, 0, 0)
+	cmap, _ := parseCmapBytes(t, data, 10)
+	fnt := &Font{font: &font{cmap: cmap}}
+	for i := 0; i < 20; i++ {
+		assert.Equal(t, map[rune]GlyphIndex{'A': 3}, fnt.GetCmap(1, 0))
+	}
 }
 
 // TestParseCmapFormat0_MatchesUnicode asserts the format 0 subtable of a real
