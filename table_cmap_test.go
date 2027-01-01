@@ -411,6 +411,20 @@ func TestParseCmap_SharedSubtable(t *testing.T) {
 	assert.Less(t, alloc, uint64(256<<20), "a shared subtable must be parsed once")
 }
 
+// TestParseCmap_SharedUnicodeWindows asserts a subtable with 16-bit codes that
+// the Unicode and Windows platforms share is parsed once.
+func TestParseCmap_SharedUnicodeWindows(t *testing.T) {
+	data := cmapTableBytes([][3]uint16{{0, 3, 0}, {3, 1, 0}}, cmap4Bytes([]uint16{'a'}, []uint16{'c'}, []uint16{0xFFA0}, []uint16{0}, nil)) // 0xFFA0 is 1-'a' mod 65536
+	setSubtableFormat(data, 0, 4)
+	cmap, _ := parseCmapBytes(t, data, 10)
+	unicode, windows := cmap.subtables["4,0,3"], cmap.subtables["4,3,1"]
+	require.NotNil(t, unicode)
+	require.NotNil(t, windows)
+	assert.Equal(t, 3, windows.platformID)
+	assert.Equal(t, map[rune]GlyphIndex{'a': 1, 'b': 2, 'c': 3}, windows.cmap)
+	assert.Equal(t, reflect.ValueOf(unicode.cmap).Pointer(), reflect.ValueOf(windows.cmap).Pointer(), "must be parsed once")
+}
+
 // TestParseCmap_TotalMappingsCapped asserts parsing stops once distinct
 // subtables cost more than maxCmapCost.
 func TestParseCmap_TotalMappingsCapped(t *testing.T) {

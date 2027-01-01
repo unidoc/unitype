@@ -145,6 +145,16 @@ func (f *font) parseCmap(r *byteReader) (*cmapTable, error) {
 		}
 		if cmap != nil {
 			parsed[pk] = cmap
+			if format < 8 {
+				// The codes have at most 16 bits, which decode the same in UCS-2 and
+				// UCS-4. Most fonts use one subtable for (0,3) and (3,1).
+				switch pk.encoding {
+				case cmapEncodingUCS2:
+					parsed[parsedKey{enc.offset, cmapEncodingUCS4}] = cmap
+				case cmapEncodingUCS4:
+					parsed[parsedKey{enc.offset, cmapEncodingUCS2}] = cmap
+				}
+			}
 			cost += len(cmap.charcodeToGID) + len(cmap.runes)
 			t.subtables[key] = cmap
 			t.subtableKeys = append(t.subtableKeys, key)
