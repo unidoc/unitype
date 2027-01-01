@@ -77,7 +77,9 @@ const (
 func getCmapEncoding(platformID, encodingID int) cmapEncoding {
 	switch platformID {
 	case platformIDUnicode:
-		return cmapEncodingUCS2
+		// The 16-bit codes of the encodings limited to the Basic Multilingual Plane decode the
+		// same as in UCS-2.
+		return cmapEncodingUCS4
 	case platformIDMacintosh:
 		return cmapEncodingMacRoman
 	case platformIDWindows:
