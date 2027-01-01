@@ -209,11 +209,17 @@ func (f *font) parseCmapSubtableFormat0(r *byteReader, platformID, encodingID in
 	//   Certain implementations preserve minimal info and a conversion function.
 	//   The encoding determines the number of bytes per charcode and mapping to rune.
 	//   (cmapEncoder).
-	cmap := map[rune]GlyphIndex{}
+	mapped := 0
+	for _, glyphID := range st.glyphIDArray {
+		if glyphID != 0 && int(glyphID) < int(f.maxp.numGlyphs) {
+			mapped++
+		}
+	}
+	cmap := make(map[rune]GlyphIndex, mapped)
 	// The runes and charcodes are indexed by glyph, which is below 256 here.
 	runes := make([]rune, len(st.glyphIDArray))
 	charcodes := make([]CharCode, len(st.glyphIDArray))
-	charcodeToGID := map[CharCode]GlyphIndex{}
+	charcodeToGID := make(map[CharCode]GlyphIndex, mapped)
 
 	for i, glyphID := range st.glyphIDArray {
 		code, gid := CharCode(i), GlyphIndex(glyphID)

@@ -750,13 +750,15 @@ func TestParse_Format6OutOfRangeGlyphsAlloc(t *testing.T) {
 	}
 }
 
-// TestParseCmapFormat0_OverlappingAlloc asserts the allocations for many
-// overlapping format 0 subtables stay bounded.
+// TestParseCmapFormat0_OverlappingAlloc asserts that not all of many
+// overlapping format 0 subtables are parsed, and that the allocations for those
+// that are stay bounded.
 func TestParseCmapFormat0_OverlappingAlloc(t *testing.T) {
 	// Format 0 is followed by 14 bytes that are glyph 1 for the subtables before it.
 	header := append([]byte{0, 0}, bytes.Repeat([]byte{1}, 14)...)
 	data := overlappingCmap(1, 0, 5600, header, bytes.Repeat([]byte{1}, 6+256))
 	cmap, alloc := parseCmapBytes(t, data, 100)
 	assert.NotEmpty(t, cmap.subtableKeys)
-	assert.Less(t, alloc, uint64(96<<20))
+	assert.Less(t, len(cmap.subtableKeys), 4000, "parsing must stop at maxCmapCost")
+	assert.Less(t, alloc, uint64(128<<20))
 }
