@@ -27,7 +27,7 @@ type cmapTable struct {
 
 	// Processed data:
 	subtables    map[string]*cmapSubtable
-	subtableKeys []string // "format,platformID,encodingID".
+	subtableKeys []string // "format,platformID,encodingID". Unique, in the order of the encoding records.
 }
 
 type encodingRecord struct {
@@ -77,6 +77,11 @@ func (f *font) parseCmap(r *byteReader) (*cmapTable, error) {
 	// Process the encoding subtables. Records sharing a subtable offset and
 	// rune decoding reuse one parse, and parsing stops once the subtables
 	// parsed so far cost more than maxCmapCost.
+	//
+	// Only the first subtable of each format and encoding is kept. Several are
+	// valid on the Macintosh platform only, one per language. The specification
+	// wants encoding records sorted by language, so the first is the one that is
+	// not specific to a language (0), if the font has it.
 	type parsedKey struct {
 		offset   offset32
 		encoding cmapEncoding
@@ -88,9 +93,11 @@ func (f *font) parseCmap(r *byteReader) (*cmapTable, error) {
 		if prev, ok := parsed[pk]; ok {
 			cmap := *prev
 			cmap.platformID, cmap.encodingID = int(enc.platformID), int(enc.encodingID)
-			key := fmt.Sprintf("%d,%d,%d", cmap.format, enc.platformID, enc.encodingID)
-			t.subtables[key] = &cmap
-			t.subtableKeys = append(t.subtableKeys, key)
+			key := cmapSubtableKey(cmap.format, enc)
+			if _, has := t.subtables[key]; !has {
+				t.subtables[key] = &cmap
+				t.subtableKeys = append(t.subtableKeys, key)
+			}
 			continue
 		}
 		if cost > maxCmapCost {
@@ -112,6 +119,12 @@ func (f *font) parseCmap(r *byteReader) (*cmapTable, error) {
 		}
 
 		logrus.Debugf("Format: %d", format)
+		key := cmapSubtableKey(int(format), enc)
+		if _, has := t.subtables[key]; has {
+			logrus.Debugf("Another cmap subtable %s, skipping", key)
+			continue
+		}
+
 		var cmap *cmapSubtable
 		switch format {
 		case 0:
@@ -132,8 +145,17 @@ func (f *font) parseCmap(r *byteReader) (*cmapTable, error) {
 		}
 		if cmap != nil {
 			parsed[pk] = cmap
+			if format < 8 {
+				// The codes have at most 16 bits, which decode the same in UCS-2 and
+				// UCS-4. Most fonts use one subtable for (0,3) and (3,1).
+				switch pk.encoding {
+				case cmapEncodingUCS2:
+					parsed[parsedKey{enc.offset, cmapEncodingUCS4}] = cmap
+				case cmapEncodingUCS4:
+					parsed[parsedKey{enc.offset, cmapEncodingUCS2}] = cmap
+				}
+			}
 			cost += len(cmap.charcodeToGID) + len(cmap.runes)
-			key := fmt.Sprintf("%d,%d,%d", format, enc.platformID, enc.encodingID)
 			t.subtables[key] = cmap
 			t.subtableKeys = append(t.subtableKeys, key)
 			logrus.Debugf("KEY: %s <-> %T", key, cmap.ctx)
@@ -141,6 +163,12 @@ func (f *font) parseCmap(r *byteReader) (*cmapTable, error) {
 	}
 
 	return t, nil
+}
+
+// cmapSubtableKey returns the key in cmapTable.subtables of a subtable with
+// the format `format` that the encoding record `enc` is for.
+func cmapSubtableKey(format int, enc encodingRecord) string {
+	return fmt.Sprintf("%d,%d,%d", format, enc.platformID, enc.encodingID)
 }
 
 // cmap subtable data.
@@ -152,11 +180,10 @@ type cmapSubtable struct {
 	ctx interface{} // The specific subtable, e.g. cmapSubtableFormat0, etc.
 
 	// TODO: Need GID to rune map too? or just a list of runes (with length = numGlyphs, i.e. one rune per gid)
-	cmap                map[rune]GlyphIndex
-	runes               []rune
-	charcodes           []CharCode
-	charcodeToGID       map[CharCode]GlyphIndex
-	runeToCharcodeBytes map[rune][]byte // Quick for going rune -> encoded bytes (charcodes).
+	cmap          map[rune]GlyphIndex
+	runes         []rune
+	charcodes     []CharCode
+	charcodeToGID map[CharCode]GlyphIndex
 }
 
 // cmapSubtableFormat0 represents format 0: Byte encoding table.
@@ -164,7 +191,7 @@ type cmapSubtable struct {
 type cmapSubtableFormat0 struct {
 	length       uint16
 	language     uint16
-	glyphIDArray []uint8 // len = 256.
+	glyphIDArray []uint8 // len = 256. Glyph index for each character code.
 }
 
 func (f *font) parseCmapSubtableFormat0(r *byteReader, platformID, encodingID int) (*cmapSubtable, error) {
@@ -192,35 +219,47 @@ func (f *font) parseCmapSubtableFormat0(r *byteReader, platformID, encodingID in
 	//   Certain implementations preserve minimal info and a conversion function.
 	//   The encoding determines the number of bytes per charcode and mapping to rune.
 	//   (cmapEncoder).
-	cmap := map[rune]GlyphIndex{}
+	mapped := 0
+	for _, glyphID := range st.glyphIDArray {
+		if glyphID != 0 && int(glyphID) < int(f.maxp.numGlyphs) {
+			mapped++
+		}
+	}
+	cmap := make(map[rune]GlyphIndex, mapped)
+	// The runes and charcodes are indexed by glyph, which is below 256 here.
 	runes := make([]rune, len(st.glyphIDArray))
-	runeToCharcodeBytes := map[rune][]byte{}
 	charcodes := make([]CharCode, len(st.glyphIDArray))
-	charcodeToGID := map[CharCode]GlyphIndex{}
+	charcodeToGID := make(map[CharCode]GlyphIndex, mapped)
 
-	for glyphID, code := range st.glyphIDArray {
-		charcodeToGID[CharCode(code)] = GlyphIndex(glyphID)
-		codeBytes := runeDecoder.ToBytes(uint32(code))
-		r := runeDecoder.DecodeRune(codeBytes)
-		runes[glyphID] = r
-		charcodes[glyphID] = CharCode(code)
+	for i, glyphID := range st.glyphIDArray {
+		code, gid := CharCode(i), GlyphIndex(glyphID)
+		if gid == 0 {
+			// Unmapped (notdef).
+			continue
+		}
+		if int(gid) >= int(f.maxp.numGlyphs) {
+			logrus.Debugf("cmap format 0 code %d: gid >= numGlyphs (%d >= %d), skipping", code, gid, f.maxp.numGlyphs)
+			continue
+		}
+		r := runeDecoder.decodeCharcode(uint32(code))
+		runes[gid] = r
+		charcodes[gid] = code
+		charcodeToGID[code] = gid
 		if _, has := cmap[r]; !has {
 			// Avoid overwrite, if get same twice, use the earlier entry.
-			cmap[r] = GlyphIndex(glyphID)
-			runeToCharcodeBytes[r] = codeBytes
+			cmap[r] = gid
 		}
 	}
 
 	return &cmapSubtable{
-		format:              0,
-		platformID:          platformID,
-		encodingID:          encodingID,
-		cmap:                cmap,
-		runes:               runes,
-		runeToCharcodeBytes: runeToCharcodeBytes,
-		charcodes:           charcodes,
-		charcodeToGID:       charcodeToGID,
-		ctx:                 st,
+		format:        0,
+		platformID:    platformID,
+		encodingID:    encodingID,
+		cmap:          cmap,
+		runes:         runes,
+		charcodes:     charcodes,
+		charcodeToGID: charcodeToGID,
+		ctx:           st,
 	}, nil
 }
 
@@ -454,16 +493,32 @@ func (f *font) parseCmapSubtableFormat6(r *byteReader, platformID, encodingID in
 		return nil, err
 	}
 
+	// Codes with a glyph beyond those of the font are skipped. Towards
+	// maxCmapCost they count for their place in the per-glyph arrays, but not as
+	// mapped codes, so they are neither logged nor decoded one by one.
+	inRange := 0
+	for _, gid := range st.glyphIDArray {
+		if int(gid) < int(f.maxp.numGlyphs) {
+			inRange++
+		}
+	}
+	if inRange < int(st.entryCount) {
+		logrus.Debugf("cmap format 6: skipping %d codes with gid >= numGlyphs (%d)", int(st.entryCount)-inRange, f.maxp.numGlyphs)
+	}
+
 	encoding := getCmapEncoding(platformID, encodingID)
 	runeDecoder := encoding.GetRuneDecoder()
 
 	cmap := map[rune]GlyphIndex{}
 	runes := make([]rune, st.entryCount)
 	charcodes := make([]CharCode, st.entryCount)
-	charcodeMap := make(map[CharCode]GlyphIndex, st.entryCount)
+	charcodeMap := make(map[CharCode]GlyphIndex, inRange)
 	for i := 0; i < int(st.entryCount); i++ {
 		gid := GlyphIndex(st.glyphIDArray[i])
 		code := st.firstCode + uint16(i)
+		if int(gid) >= int(f.maxp.numGlyphs) {
+			continue
+		}
 		r := runeDecoder.decodeCharcode(uint32(code))
 		runes[i] = r
 		charcodes[i] = CharCode(code)

@@ -79,12 +79,17 @@ func ValidateFile(filePath string) error {
 
 // GetCmap returns the specific cmap specified by `platformID` and platform-specific `encodingID`.
 // If not available, nil is returned. Used in PDF for decoding.
+// If the font has several, the first is returned. In Macintosh fonts with one for each of several
+// languages, that is the one that is not specific to a language, if there is one.
 func (f *Font) GetCmap(platformID, encodingID int) map[rune]GlyphIndex {
 	if f.cmap == nil {
 		return nil
 	}
 
-	for _, subt := range f.cmap.subtables {
+	// In the order of the encoding records, so that the first is used if
+	// subtables of several formats match.
+	for _, key := range f.cmap.subtableKeys {
+		subt := f.cmap.subtables[key]
 		if subt.platformID == platformID && subt.encodingID == encodingID {
 			return subt.cmap
 		}
@@ -93,33 +98,91 @@ func (f *Font) GetCmap(platformID, encodingID int) map[rune]GlyphIndex {
 	return nil
 }
 
+const (
+	// symbolRuneOffset is where symbol fonts have their character codes
+	// 0x00-0xFF in the Windows symbol subtable: at U+F000-U+F0FF.
+	symbolRuneOffset = 0xF000
+	maxSymbolCode    = 0xFF
+)
+
+// lookupOrder lists the cmap subtables that LookupRunes searches, in order.
+//
+// The Unicode subtables are in the order HarfBuzz prefers them. Those with
+// 32-bit codes are first: the OpenType specification wants them used, and
+// their characters to be a superset of those in the 16-bit ones.
+//
+// The symbol subtable is next, as its codes are not Unicode. Macintosh Roman
+// is last, as its at most 256 characters may have other glyphs than in the
+// Unicode subtables.
+//
+// (0,5) is left out, as it holds variation sequences and not characters.
+var lookupOrder = [...]struct {
+	platformID, encodingID int
+	symbol                 bool
+}{
+	{platformID: platformIDWindows, encodingID: 10},
+	{platformID: platformIDUnicode, encodingID: 6},
+	{platformID: platformIDUnicode, encodingID: 4},
+	{platformID: platformIDWindows, encodingID: 1},
+	{platformID: platformIDUnicode, encodingID: 3},
+	{platformID: platformIDUnicode, encodingID: 2},
+	{platformID: platformIDUnicode, encodingID: 1},
+	{platformID: platformIDUnicode, encodingID: 0},
+	{platformID: platformIDWindows, encodingID: 0, symbol: true},
+	{platformID: platformIDMacintosh, encodingID: 0},
+}
+
 // LookupRunes looks up each rune in `rune` and returns a matching slice of glyph indices.
 // When a rune is not found, a GID of 0 is used (notdef).
+//
+// The cmap subtables are searched for a glyph other than notdef: first the
+// Unicode ones, then Windows symbol and Macintosh Roman. Symbol fonts have
+// their characters at U+F000-U+F0FF, and are also searched there for U+0000-U+00FF.
 func (f *Font) LookupRunes(runes []rune) []GlyphIndex {
-	var maps []map[rune]GlyphIndex
-	// Search order (3,1), (1,0), (0,3), (3,10).
-	maps = append(maps,
-		f.GetCmap(3, 1),
-		f.GetCmap(1, 0),
-		f.GetCmap(0, 3),
-		f.GetCmap(3, 10),
-	)
-
+	cmaps := f.lookupCmaps()
 	var indices []GlyphIndex
 	for _, r := range runes {
-		index := GlyphIndex(0)
-		for _, cmap := range maps {
-			ind, has := cmap[r]
-			if has {
-				index = ind
-				break
-			}
-		}
-		indices = append(indices, index)
+		indices = append(indices, cmaps.lookup(r))
 	}
 	logrus.Debugf("Runes: %+v %s", runes, string(runes))
 	logrus.Debugf("GIDs: %+v", indices)
 	return indices
+}
+
+// lookupCmaps holds the cmap subtables of a font in lookupOrder, nil for those
+// the font does not have.
+type lookupCmaps [len(lookupOrder)]map[rune]GlyphIndex
+
+// lookupCmaps returns the subtables that GetCmap returns for lookupOrder. It
+// goes through the subtables of the font once.
+func (f *Font) lookupCmaps() lookupCmaps {
+	var cmaps lookupCmaps
+	if f.cmap == nil {
+		return cmaps
+	}
+	for _, key := range f.cmap.subtableKeys {
+		subt := f.cmap.subtables[key]
+		for i, id := range lookupOrder {
+			if cmaps[i] == nil && subt.platformID == id.platformID && subt.encodingID == id.encodingID {
+				cmaps[i] = subt.cmap
+			}
+		}
+	}
+	return cmaps
+}
+
+// lookup returns the glyph of `r` in the first subtable that has one, or 0.
+func (cmaps *lookupCmaps) lookup(r rune) GlyphIndex {
+	for i, cmap := range cmaps {
+		index := cmap[r]
+		if index == 0 && lookupOrder[i].symbol && 0 <= r && r <= maxSymbolCode {
+			index = cmap[symbolRuneOffset+r]
+		}
+		if index != 0 {
+			return index
+		}
+	}
+	return 0
 }
 
 // SubsetKeepRunes prunes data for all GIDs except the ones corresponding to `runes`.  The GIDs are
@@ -132,6 +195,9 @@ func (f *Font) SubsetKeepRunes(runes []rune) (*Font, error) {
 // SubsetKeepIndices prunes data for all GIDs outside of `indices`. The GIDs are maintained.
 // This typically works well and is a simple way to prune most of the unnecessary data as the
 // glyf table is usually the biggest by far.
+//
+// A glyph that the Macintosh Roman cmap subtable has for the same character as
+// one in `indices` is kept too, unless the font has the character in its (3,1) subtable.
 func (f *Font) SubsetKeepIndices(indices []GlyphIndex) (*Font, error) {
 	newfnt := font{}
 
@@ -139,6 +205,9 @@ func (f *Font) SubsetKeepIndices(indices []GlyphIndex) (*Font, error) {
 	// glyphs depending on other glyphs.
 	gidIncludedMap := make(map[GlyphIndex]struct{}, len(indices))
 	for _, gid := range indices {
+		gidIncludedMap[gid] = struct{}{}
+	}
+	for _, gid := range f.macintoshAlternates(gidIncludedMap) {
 		gidIncludedMap[gid] = struct{}{}
 	}
 
@@ -277,6 +346,28 @@ func (f *Font) SubsetKeepIndices(indices []GlyphIndex) (*Font, error) {
 	return subfnt.SubsetFirst(maxNeededNum)
 }
 
+// macintoshAlternates returns the glyphs that the Macintosh Roman cmap subtable
+// has for characters for which LookupRunes returns another glyph, in `included`.
+//
+// PDF viewers use that subtable for simple TrueType fonts without a (3,1) one,
+// also when the font has other Unicode subtables (ISO 32000-1, 9.6.6.4), so
+// text can show either glyph.
+func (f *Font) macintoshAlternates(included map[GlyphIndex]struct{}) []GlyphIndex {
+	cmaps := f.lookupCmaps()
+	windows := f.GetCmap(platformIDWindows, 1)
+	var alternates []GlyphIndex
+	for r, gid := range f.GetCmap(platformIDMacintosh, 0) {
+		if gid == 0 || windows[r] != 0 {
+			continue
+		}
+		preferred := cmaps.lookup(r)
+		if _, has := included[preferred]; has && preferred != gid {
+			alternates = append(alternates, gid)
+		}
+	}
+	return alternates
+}
+
 // SubsetFirst creates a subset of `f` limited to only the first `numGlyphs` glyphs.
 // Prunes out the glyphs from the previous font beyond that number.
 // NOTE: If any of the first numGlyphs depend on later glyphs, it can lead to incorrect rendering.
@@ -405,11 +496,17 @@ func (f *Font) SubsetFirst(numGlyphs int) (*Font, error) {
 			subt := f.cmap.subtables[name]
 			switch t := subt.ctx.(type) {
 			case cmapSubtableFormat0:
-				for i := range t.glyphIDArray {
-					if i > numGlyphs {
-						t.glyphIDArray[i] = 0
+				// A copy, as `subt` belongs to the original font.
+				newt := t
+				newt.glyphIDArray = make([]uint8, len(t.glyphIDArray))
+				for code, gid := range t.glyphIDArray {
+					if int(gid) < numGlyphs {
+						newt.glyphIDArray[code] = gid
 					}
 				}
+				newsubt := *subt
+				newsubt.ctx = newt
+				subt = &newsubt
 			case cmapSubtableFormat4:
 				newt := cmapSubtableFormat4{}
 				// Generates a new table: going from glyph index 0 up to numGlyphs.
